@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -53,6 +54,53 @@ def _shard(path: Path, *, seed: int, accuracy: float) -> None:
         json.dumps({"seed": seed, "per_task_accuracy": [accuracy, accuracy]}),
         encoding="utf-8",
     )
+
+
+def _rule_shard(
+    path: Path,
+    *,
+    config_name: str,
+    seed: int,
+    accuracy: float,
+    n_tasks: int,
+    task_length: int = 5000,
+    base_learner: str = "upgd_w",
+    noise_mode: str = "step",
+) -> None:
+    """Write a full legacy v1 screening shard that passes ``load_shard``.
+
+    The maintained rule-discovery summary now validates every stage input
+    through the trusted screening boundary, so its fixtures must be complete
+    v1 shards rather than the two-field stubs used by unrelated tools.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema": "alberta.ipmnist_screening.shard.v1",
+        "config_name": config_name,
+        "base_learner": base_learner,
+        "seed": seed,
+        "noise_mode": noise_mode,
+        "config": {
+            "n_tasks": n_tasks,
+            "task_length": task_length,
+            "input_dim": 784,
+            "hidden1": 300,
+            "hidden2": 150,
+            "n_classes": 10,
+        },
+        "per_task_accuracy": [accuracy] * n_tasks,
+        "per_task_loss": [0.5] * n_tasks,
+        "per_task_plasticity": [0.5] * n_tasks,
+        "hyperparameters": {},
+        "environment": {
+            "jax": "0.11.0",
+            "numpy": "2.5.1",
+            "python": "3.12.3",
+            "platform": "Linux-test",
+        },
+        "wall_clock_seconds": 1.0,
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
 
 
 def _ceiling_run(
@@ -677,7 +725,13 @@ def test_rule_discovery_summary_uses_explicit_directories(tmp_path: Path) -> Non
     for name in SCREEN_ARMS:
         for seed in (0, 1, 2):
             accuracy = 0.8 if name == CHAMPION else 0.79
-            _shard(screen / f"{name}_seed{seed}.json", seed=seed, accuracy=accuracy)
+            _rule_shard(
+                screen / f"{name}_seed{seed}.json",
+                config_name=name,
+                seed=seed,
+                accuracy=accuracy,
+                n_tasks=60,
+            )
 
     summary = build_rule_discovery_summary(screen, confirm)
 
@@ -740,7 +794,13 @@ def test_rule_summary_requires_payload_seed_to_match_requested_seed(
     tmp_path: Path,
 ) -> None:
     screen = tmp_path / "screen"
-    _shard(screen / f"{SCREEN_ARMS[0]}_seed0.json", seed=1, accuracy=0.8)
+    _rule_shard(
+        screen / f"{SCREEN_ARMS[0]}_seed0.json",
+        config_name=SCREEN_ARMS[0],
+        seed=1,
+        accuracy=0.8,
+        n_tasks=60,
+    )
     with pytest.raises(ValueError, match="does not match requested seed"):
         build_legacy_rule_discovery_summary(
             screen, tmp_path / "confirm", seeds=(0,)
@@ -752,12 +812,117 @@ def test_rule_summary_rejects_partial_confirmation_seed_set(tmp_path: Path) -> N
     confirm = tmp_path / "confirm"
     for name in SCREEN_ARMS:
         for seed in (0, 1):
-            _shard(screen / f"{name}_seed{seed}.json", seed=seed, accuracy=0.8)
-    _shard(
-        confirm / "disc_r1_pscale_norms_seed0.json", seed=0, accuracy=0.8
+            _rule_shard(
+                screen / f"{name}_seed{seed}.json",
+                config_name=name,
+                seed=seed,
+                accuracy=0.8,
+                n_tasks=60,
+            )
+    _rule_shard(
+        confirm / "disc_r1_pscale_norms_seed0.json",
+        config_name="disc_r1_pscale_norms",
+        seed=0,
+        accuracy=0.8,
+        n_tasks=200,
     )
     with pytest.raises(ValueError, match="confirmation seeds are incomplete"):
         build_legacy_rule_discovery_summary(screen, confirm, seeds=(0, 1))
+
+
+def test_rule_discovery_summary_rejects_arm_substitution(tmp_path: Path) -> None:
+    """A valid champion payload placed under a discovery filename is rejected.
+
+    Before the fix the summary selected shards purely by filename and attached
+    the champion's mean online accuracy to ``disc_r1``; the load boundary now
+    binds the payload ``config_name`` to the expected arm.
+    """
+    screen = tmp_path / "screen"
+    # Genuine sigma0_shiftnorm_d099 payload, but written to the disc_r1 path.
+    _rule_shard(
+        screen / "disc_r1_seed0.json",
+        config_name=CHAMPION,
+        seed=0,
+        accuracy=0.8635099821666665,
+        n_tasks=60,
+    )
+    with pytest.raises(ValueError, match="not the expected arm 'disc_r1'"):
+        build_legacy_rule_discovery_summary(screen, tmp_path / "confirm", seeds=(0,))
+
+
+def test_rule_discovery_summary_rejects_stage_substitution(tmp_path: Path) -> None:
+    """Genuine 60-task screen shards must not be published as confirmation.
+
+    Both confirm arms carry their correct ``config_name`` but a 60-task screen
+    curve; the confirmation stage now requires 200 tasks and rejects them
+    before any 60-task curve is published under ``confirm_200_task``.
+    """
+    screen = tmp_path / "screen"
+    confirm = tmp_path / "confirm"
+    for name in SCREEN_ARMS:
+        _rule_shard(
+            screen / f"{name}_seed0.json",
+            config_name=name,
+            seed=0,
+            accuracy=0.8,
+            n_tasks=60,
+        )
+    for name in ("disc_r1_pscale_norms", CHAMPION):
+        _rule_shard(
+            confirm / f"{name}_seed0.json",
+            config_name=name,
+            seed=0,
+            accuracy=0.8,
+            n_tasks=60,
+        )
+    with pytest.raises(
+        ValueError, match="has 60 tasks but this stage requires 200"
+    ):
+        build_legacy_rule_discovery_summary(screen, confirm, seeds=(0,))
+
+
+def test_rule_discovery_summary_accepts_genuine_stage_classified_shards(
+    tmp_path: Path,
+) -> None:
+    """Correctly classified genuine fixtures still build and hash consistently.
+
+    This guards against over-strict validation: full 60-task screen shards and
+    200-task confirmation shards build a v2 summary whose recorded legacy hash
+    matches the independently canonicalized legacy payload.
+    """
+    screen = tmp_path / "screen"
+    confirm = tmp_path / "confirm"
+    for name in SCREEN_ARMS:
+        for seed in (0, 1, 2):
+            accuracy = 0.8 if name == CHAMPION else 0.79
+            _rule_shard(
+                screen / f"{name}_seed{seed}.json",
+                config_name=name,
+                seed=seed,
+                accuracy=accuracy,
+                n_tasks=60,
+            )
+    for name in ("disc_r1_pscale_norms", CHAMPION):
+        for seed in (0, 1, 2):
+            _rule_shard(
+                confirm / f"{name}_seed{seed}.json",
+                config_name=name,
+                seed=seed,
+                accuracy=0.81,
+                n_tasks=200,
+            )
+
+    legacy = build_legacy_rule_discovery_summary(screen, confirm)
+    summary = build_rule_discovery_summary(screen, confirm)
+
+    assert summary["confirm_200_task"][CHAMPION]["mean"] == pytest.approx(0.81)
+    assert summary["screen_60_task"][CHAMPION]["mean"] == pytest.approx(0.8)
+    expected_hash = hashlib.sha256(
+        json.dumps(
+            legacy, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode()
+    ).hexdigest()
+    assert summary["legacy_compatibility"]["canonical_sha256"] == expected_hash
 
 
 def test_current_rule_discovery_legacy_payload_reconstructs_exactly() -> None:
