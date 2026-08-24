@@ -3418,3 +3418,46 @@ def test_fixed_budget_outer_jit_shapes_and_saturating_counters() -> None:
             jnp.ones((3,), dtype=jnp.float32),
             jnp.ones((1, 1), dtype=jnp.float32),
         )
+
+
+# ---------------------------------------------------------------------------
+# Regression: floored masked baseline silently loses centering (issue #2409).
+#
+# ``FixedBudgetFeatureLearner._resource_log_weight_update`` builds a centering
+# baseline by dividing the masked-in allocation by a floored mass.  Once the
+# masked-in entries carry less mass than the old ``1e-12`` floor, the divisor
+# stopped equalling the true mass and the baseline collapsed toward zero.  A
+# valid convex baseline over survivors with scores 1.0 and 3.0 is 2.0, so the
+# centered advantages (``scores - baseline``) must be -1.0 / +1.0.  With a
+# zero-preference start and unit learning rate, the mean-centered update leaves
+# the masked leader's log-weight at exactly 0.0.
+# ---------------------------------------------------------------------------
+
+
+def test_feature_resource_update_masked_baseline_stays_centered() -> None:
+    learner = FixedBudgetFeatureLearner(n_features=4, n_tasks=2, resource_exploration=0.0)
+    finite = jnp.asarray([False, True, True])
+    scores = jnp.asarray([0.0, 1.0, 3.0], dtype=jnp.float32)
+    for gap in (0.0, 30.0, 60.0, 90.0, 200.0):
+        allocation = jax.nn.softmax(jnp.asarray([gap, 0.0, 0.0], dtype=jnp.float32))
+        new_log_weights = learner._resource_log_weight_update(
+            jnp.zeros(3, dtype=jnp.float32), allocation, scores, finite
+        )
+        assert bool(jnp.all(jnp.isfinite(new_log_weights)))
+        # Masked leader keeps advantage 0.0 and the update mean-centers to 0.0.
+        assert float(new_log_weights[0]) == pytest.approx(0.0, abs=1e-5)
+        assert float(new_log_weights[1]) == pytest.approx(-1.0, abs=1e-5)
+        assert float(new_log_weights[2]) == pytest.approx(1.0, abs=1e-5)
+
+
+def test_feature_resource_update_masked_baseline_is_shift_invariant() -> None:
+    learner = FixedBudgetFeatureLearner(n_features=4, n_tasks=2, resource_exploration=0.0)
+    finite = jnp.asarray([False, True, True])
+    allocation = jax.nn.softmax(jnp.asarray([90.0, 0.0, 0.0], dtype=jnp.float32))
+    for shift in (0.0, 10.0, 100.0):
+        scores = jnp.asarray([0.0, 1.0 + shift, 3.0 + shift], dtype=jnp.float32)
+        new_log_weights = learner._resource_log_weight_update(
+            jnp.zeros(3, dtype=jnp.float32), allocation, scores, finite
+        )
+        assert float(new_log_weights[1]) == pytest.approx(-1.0, abs=1e-5)
+        assert float(new_log_weights[2]) == pytest.approx(1.0, abs=1e-5)

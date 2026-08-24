@@ -50,6 +50,7 @@ from alberta_framework.core.update_safety import (
 )
 
 _INT32_MAX = 2**31 - 1
+_FLOAT32_TINY = float(np.finfo(np.float32).tiny)
 _ACTUAL_INT_TYPES = frozenset(
     {int, *(np.dtype(code).type for code in "bBhHiIlLqQpP")}
 )
@@ -205,6 +206,32 @@ def _weighted_cost_terms(costs: Array, cost_weight: float) -> tuple[Array, Array
     valid = (~used) | (jnp.isfinite(costs) & (costs >= 0.0) & jnp.isfinite(weighted))
     terms = jnp.where(used & valid, weighted, jnp.zeros_like(weighted))
     return terms, valid
+
+
+def _masked_convex_allocation(mask: Array, weights: Array) -> Array:
+    """Convex allocation over ``mask`` that never loses centering to a floor.
+
+    The centering baseline is a convex combination of the participating (masked)
+    values, so the masked allocation must sum to one over ``mask`` whenever the
+    participating entries hold any representable mass.  Dividing by a floored
+    mass (``max(sum, 1e-12)``) silently produces a sub-unit partial row once the
+    true masked mass drops below the floor, pulling the baseline toward zero.
+    Here the true mass is used directly when it is representable, and the only
+    convex answer left when the mass has underflowed -- a uniform allocation over
+    the masked entries -- is used otherwise.  Both branches are computed with a
+    guarded denominator so the unused branch never yields ``nan``/``inf``.  The
+    empty-mask case keeps the all-zero no-op the callers already relied on.
+    """
+    masked_mass = jnp.sum(jnp.where(mask, weights, 0.0))
+    mass_representable = masked_mass >= _FLOAT32_TINY
+    safe_mass = jnp.where(mass_representable, masked_mass, jnp.ones_like(masked_mass))
+    valid_count = jnp.sum(mask.astype(weights.dtype))
+    uniform = jnp.where(mask, 1.0 / jnp.maximum(valid_count, 1.0), 0.0)
+    return jnp.where(
+        mass_representable,
+        jnp.where(mask, weights / safe_mass, 0.0),
+        uniform,
+    )
 
 
 def _require_theorem_real(name: str, value: object, *, positive: bool) -> float:
@@ -594,8 +621,7 @@ class LearnedResourceManager:
         adjusted = jnp.where(valid_actions, safe_losses + cost_terms, 0.0)
 
         weights = self._weights_jit(state, context)
-        finite_weight_sum = jnp.maximum(jnp.sum(jnp.where(valid_actions, weights, 0.0)), 1e-12)
-        masked_weights = jnp.where(valid_actions, weights / finite_weight_sum, 0.0)
+        masked_weights = _masked_convex_allocation(valid_actions, weights)
         baseline = jnp.sum(masked_weights * adjusted)
         advantages = jnp.where(valid_actions, baseline - adjusted, 0.0)
         advantages = jnp.clip(
@@ -1191,8 +1217,7 @@ class GeneratorMetaResourceManager:
         adjusted = jnp.where(finite, safe_rewards - cost_terms, 0.0)
 
         weights = self._weights_jit(state, context)
-        finite_weight_sum = jnp.maximum(jnp.sum(jnp.where(finite, weights, 0.0)), 1e-12)
-        masked_weights = jnp.where(finite, weights / finite_weight_sum, 0.0)
+        masked_weights = _masked_convex_allocation(finite, weights)
         baseline = jnp.sum(masked_weights * adjusted)
         selection_input_valid = jnp.asarray(True, dtype=jnp.bool_)
         if self._update_rule == "exp3":

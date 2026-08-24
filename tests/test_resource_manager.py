@@ -23,6 +23,7 @@ from alberta_framework.core.compositional_features import (
     CompositionalFeatureLearner,
     run_compositional_arrays,
 )
+from alberta_framework.core.resource_manager import LearnedResourceManagerState
 
 
 class TestLearnedResourceManager:
@@ -859,3 +860,119 @@ def test_resource_manager_serialized_schemas_are_exact() -> None:
         invalid.update(mutation)
         with pytest.raises(ValueError, match=match):
             GeneratorMetaResourceManager.from_config(invalid)
+
+
+# ---------------------------------------------------------------------------
+# Regression: floored masked baseline silently loses centering (issue #2409).
+#
+# When the masked-in allocation carries less mass than the old ``1e-12`` floor,
+# the floored divisor stopped equalling the true mass, so the centering
+# baseline collapsed toward zero instead of staying a convex combination of the
+# participating values.  The baseline must remain bounded by the participating
+# losses/rewards and shift by exactly ``s`` when every participating value is
+# shifted by ``s`` (the ``LearnedResourceManager`` docstring promises uniform
+# shifts are irrelevant).
+# ---------------------------------------------------------------------------
+
+_LEADER_GAPS = (0.0, 5.0, 30.0, 40.0, 60.0, 80.0, 90.0, 200.0)
+
+
+def _learned_gap_state(
+    manager: LearnedResourceManager, gap: float
+) -> LearnedResourceManagerState:
+    return manager.init().replace(  # type: ignore[attr-defined]
+        log_weights=jnp.asarray([[gap, 0.0, 0.0]], dtype=jnp.float32)
+    )
+
+
+def test_learned_masked_baseline_stays_centered_across_leader_gaps() -> None:
+    manager = LearnedResourceManager(n_actions=3, n_contexts=1, exploration=0.0)
+    for gap in _LEADER_GAPS:
+        state = _learned_gap_state(manager, gap)
+        result = manager.update(state, jnp.asarray([jnp.nan, 1.0, 3.0], dtype=jnp.float32))
+
+        assert bool(result.update_applied)
+        # Leading action is masked out by its NaN loss.
+        assert float(result.advantages[0]) == 0.0
+        # Survivors have adjusted losses 1.0 and 3.0; a convex baseline is 2.0,
+        # so the centered advantages must be +1.0 / -1.0 at every leader gap.
+        assert float(result.advantages[1]) == pytest.approx(1.0, abs=1e-5)
+        assert float(result.advantages[2]) == pytest.approx(-1.0, abs=1e-5)
+        # State is committed sensibly: the lower-loss survivor gains preference
+        # (compared on committed logits, which stay finite where softmax weights
+        # would underflow to zero at extreme gaps).
+        committed = result.state.log_weights[0]
+        assert float(committed[1]) > float(committed[2])
+
+
+def test_learned_masked_baseline_is_shift_invariant() -> None:
+    manager = LearnedResourceManager(n_actions=3, n_contexts=1, exploration=0.0)
+    reference: NDArray[np.float32] | None = None
+    for shift in (0.0, 1.0, 10.0, 100.0):
+        state = _learned_gap_state(manager, 90.0)
+        losses = jnp.asarray([jnp.nan, 1.0 + shift, 3.0 + shift], dtype=jnp.float32)
+        advantages = np.asarray(manager.update(state, losses).advantages)
+        if reference is None:
+            reference = advantages
+        np.testing.assert_allclose(advantages, reference, atol=1e-5)
+        assert float(advantages[1]) == pytest.approx(1.0, abs=1e-5)
+        assert float(advantages[2]) == pytest.approx(-1.0, abs=1e-5)
+
+
+def test_learned_empty_mask_remains_a_finite_no_op() -> None:
+    manager = LearnedResourceManager(n_actions=3, n_contexts=1, exploration=0.0)
+    state = _learned_gap_state(manager, 90.0)
+    result = manager.update(
+        state, jnp.asarray([jnp.nan, jnp.nan, jnp.nan], dtype=jnp.float32)
+    )
+    assert not bool(jnp.any(result.valid_actions))
+    assert bool(jnp.all(result.advantages == 0.0))
+    assert bool(jnp.all(jnp.isfinite(result.advantages)))
+
+
+def _centered_generator_manager() -> GeneratorMetaResourceManager:
+    return GeneratorMetaResourceManager(
+        policy_names=("a", "b", "c"),
+        op_ids=(1, 1, 3),
+        parent_modes=(0, 2, 3),
+        replacement_multipliers=(0.5, 1.0, 2.0),
+        promotion_margin_multipliers=(1.25, 1.0, 0.75),
+        candidate_min_age_multipliers=(1.5, 1.0, 0.5),
+        imprint_scales=(0.0, 0.25, 1.0),
+        learning_rate=1.0,
+        exploration=0.0,
+    )
+
+
+def test_generator_masked_baseline_stays_centered_across_leader_gaps() -> None:
+    manager = _centered_generator_manager()
+    for gap in _LEADER_GAPS:
+        state = manager.init().replace(  # type: ignore[attr-defined]
+            log_weights=jnp.asarray([[gap, 0.0, 0.0]], dtype=jnp.float32)
+        )
+        # Rewards are maximized here, so the sign convention inverts.
+        result = manager.update(state, jnp.asarray([jnp.nan, 1.0, 3.0], dtype=jnp.float32))
+
+        assert bool(result.update_applied)
+        assert float(result.advantages[0]) == 0.0
+        assert float(result.advantages[1]) == pytest.approx(-1.0, abs=1e-5)
+        assert float(result.advantages[2]) == pytest.approx(1.0, abs=1e-5)
+        # Reward maximization: the higher-reward survivor gains committed weight.
+        committed = result.state.log_weights[0]
+        assert float(committed[2]) > float(committed[1])
+
+
+def test_generator_masked_baseline_is_shift_invariant() -> None:
+    manager = _centered_generator_manager()
+    reference: NDArray[np.float32] | None = None
+    for shift in (0.0, 1.0, 10.0, 100.0):
+        state = manager.init().replace(  # type: ignore[attr-defined]
+            log_weights=jnp.asarray([[90.0, 0.0, 0.0]], dtype=jnp.float32)
+        )
+        rewards = jnp.asarray([jnp.nan, 1.0 + shift, 3.0 + shift], dtype=jnp.float32)
+        advantages = np.asarray(manager.update(state, rewards).advantages)
+        if reference is None:
+            reference = advantages
+        np.testing.assert_allclose(advantages, reference, atol=1e-5)
+        assert float(advantages[1]) == pytest.approx(-1.0, abs=1e-5)
+        assert float(advantages[2]) == pytest.approx(1.0, abs=1e-5)

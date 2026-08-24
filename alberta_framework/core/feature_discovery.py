@@ -53,6 +53,7 @@ from alberta_framework.core.update_safety import (
 
 _INT32_MAX = 2**31 - 1
 _UINT32_MAX = 2**32 - 1
+_FLOAT32_TINY = float(np.finfo(np.float32).tiny)
 _MAX_STATE_NBYTES = 256 * 1024 * 1024
 # README / package-init public scan last-fit. Origin handed ``10**12`` to
 # ``jnp.arange`` with no reject — hang/OOM, not an INT32 leftover.
@@ -1035,9 +1036,29 @@ class FixedBudgetFeatureLearner:
         scores: Array,
         finite: Array,
     ) -> Array:
-        """Exponentiated-gradient preference update for utility scores."""
-        finite_mass = jnp.maximum(jnp.sum(jnp.where(finite, allocation, 0.0)), 1e-12)
-        masked_allocation = jnp.where(finite, allocation / finite_mass, 0.0)
+        """Exponentiated-gradient preference update for utility scores.
+
+        The centering baseline must stay a convex combination of the masked-in
+        scores, so the masked allocation must sum to one over ``finite``
+        whenever the participating entries hold any representable mass.  A
+        floored divisor (``max(sum, 1e-12)``) silently produces a sub-unit
+        partial row once the true masked mass drops below the floor, pulling the
+        baseline toward zero and degenerating the advantage into the raw score.
+        The true mass is used directly when representable; when it has
+        underflowed the only convex answer left is a uniform allocation over the
+        masked entries.  A guarded denominator keeps the unused branch finite,
+        and the empty-mask case stays the all-zero no-op.
+        """
+        finite_mass = jnp.sum(jnp.where(finite, allocation, 0.0))
+        mass_representable = finite_mass >= _FLOAT32_TINY
+        safe_mass = jnp.where(mass_representable, finite_mass, jnp.ones_like(finite_mass))
+        valid_count = jnp.sum(finite.astype(allocation.dtype))
+        uniform_allocation = jnp.where(finite, 1.0 / jnp.maximum(valid_count, 1.0), 0.0)
+        masked_allocation = jnp.where(
+            mass_representable,
+            jnp.where(finite, allocation / safe_mass, 0.0),
+            uniform_allocation,
+        )
         baseline = jnp.sum(masked_allocation * jnp.where(finite, scores, 0.0))
         advantages = jnp.where(finite, scores - baseline, 0.0)
         advantages = jnp.clip(
