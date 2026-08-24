@@ -87,6 +87,41 @@ def test_flad_jit_removes_gradient_aligned_component() -> None:
     np.testing.assert_allclose(result, [0.0, 4.0])
 
 
+def test_flad_recovers_component_when_gradient_squared_norm_underflows() -> None:
+    # For small-but-normal float32 gradients the squared norm underflows to 0.0
+    # even though the gradient itself (and <g, delta>) is representable. The
+    # projection onto span(gradient) is invariant to positive rescaling, so the
+    # residual must stay at float32-noise level at every genuinely nonzero scale
+    # rather than collapsing to delta with a spurious valid=True.
+    base = np.array([0.6, 0.8, -0.2, 0.1], dtype=np.float64)
+    delta_np = np.array([0.5, -1.25, 2.0, 0.75], dtype=np.float64)
+    delta = jnp.asarray(delta_np, dtype=jnp.float32)
+    jitted = jax.jit(flad_noise_component_transaction)
+    for scale in (1.0, 1e-10, 1e-19, 1e-20, 1e-25, 1e-30):
+        gradient_np = base * scale
+        squared_norm = float(gradient_np @ gradient_np)
+        assert squared_norm > 0.0
+        reference = delta_np - gradient_np * ((gradient_np @ delta_np) / squared_norm)
+        expected = jnp.asarray(reference, dtype=jnp.float32)
+        gradient = jnp.asarray(gradient_np, dtype=jnp.float32)
+        for fn in (flad_noise_component_transaction, jitted):
+            noise, valid = fn(delta, gradient)
+            assert bool(valid), (scale, fn)
+            assert noise.dtype == delta.dtype
+            max_err = float(jnp.max(jnp.abs(noise - expected)))
+            assert max_err < 1e-5, (scale, max_err)
+
+
+def test_flad_true_zero_gradient_returns_delta_exactly_and_valid() -> None:
+    delta = jnp.array([1.0, -2.0, 3.0], dtype=jnp.float32)
+    zero = jnp.zeros(3, dtype=jnp.float32)
+    for fn in (flad_noise_component_transaction, jax.jit(flad_noise_component_transaction)):
+        noise, valid = fn(delta, zero)
+        np.testing.assert_array_equal(noise, delta)
+        assert bool(valid)
+        assert noise.dtype == delta.dtype
+
+
 def test_streaming_matrix_evaluation_is_frozen_matched_and_nonpromoting() -> None:
     result = run_streaming_matrix_evaluation()
     assert result["schema"] == GEOMETRY_RESULT_SCHEMA

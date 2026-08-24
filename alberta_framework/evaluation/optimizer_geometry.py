@@ -203,12 +203,20 @@ def flad_noise_component_transaction(perturbation: Array, gradient: Array) -> tu
     direction = _trusted_array(gradient, name="gradient")
     if delta.shape != direction.shape or delta.ndim != 1 or delta.size < 1:
         raise ValueError("perturbation and gradient must be non-empty equal-width vectors")
-    squared_norm = jnp.vdot(direction, direction).real
-    numerator = jnp.vdot(direction, delta).real
+    # Rescale the gradient by an exact power of two so its squares cannot
+    # underflow before forming the inner products. The projection onto
+    # span(gradient) is invariant to positive rescaling, so the 2^-exponent
+    # factors cancel exactly and the residual matches the unscaled formula for
+    # every genuinely nonzero gradient (a true zero gradient keeps exponent 0,
+    # leaving the mechanism-off exact reduction unchanged).
+    _, exponent = jnp.frexp(jnp.max(jnp.abs(direction)))
+    scaled = jnp.ldexp(direction, -exponent)
+    squared_norm = jnp.vdot(scaled, scaled).real
+    numerator = jnp.vdot(scaled, delta).real
     active = squared_norm > 0.0
     denominator = jnp.where(active, squared_norm, jnp.ones_like(squared_norm))
     coefficient = numerator / denominator
-    projection = direction * coefficient * active.astype(delta.dtype)
+    projection = scaled * coefficient * active.astype(delta.dtype)
     candidate = delta - projection
     valid = (
         jnp.all(jnp.isfinite(delta))
